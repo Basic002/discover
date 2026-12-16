@@ -209,6 +209,13 @@ const Home = ({ user, setUser, authPending = false }) => {
   const [events, setEvents] = useState(() => getMemoryEvents() || []);
   const [loadingEvents, setLoadingEvents] = useState(() => !getMemoryEvents());
   const [refreshingEvents, setRefreshingEvents] = useState(true);
+  // Chargement long (serveur en train de démarrer) : on l'explique après 5 s
+  const [slowLoading, setSlowLoading] = useState(false);
+  useEffect(() => {
+    if (!loadingEvents) return;
+    const timer = setTimeout(() => setSlowLoading(true), 5000);
+    return () => clearTimeout(timer);
+  }, [loadingEvents]);
   const [freshEventsLoaded, setFreshEventsLoaded] = useState(false);
   const [favoritesSynced, setFavoritesSynced] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
@@ -977,6 +984,11 @@ const Home = ({ user, setUser, authPending = false }) => {
           {loadingEvents ? (
             <div className="text-center py-16 text-rose-500/80 font-title tracking-widest uppercase animate-pulse text-sm">
               Chargement des concerts en cours...
+              {slowLoading && (
+                <p className="mt-3 text-[11px] normal-case tracking-normal font-body text-zinc-500 animate-none">
+                  Le serveur démarre, cela peut prendre jusqu'à une minute.
+                </p>
+              )}
             </div>
           ) : filteredEvents.length === 0 ? (
             <div className="text-center py-16 text-zinc-500 font-body text-sm border border-dashed border-zinc-800/80 rounded-2xl p-8 bg-[#121215]/50">
