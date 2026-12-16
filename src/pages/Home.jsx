@@ -1,6 +1,7 @@
 import { Link, useNavigate } from "react-router-dom";
 import { useState, useEffect, useMemo } from "react";
 import api from "../api";
+import { fetchEvents, getMemoryEvents, readCachedEvents } from "../eventsCache";
 import { MapContainer, TileLayer, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import 'leaflet.markercluster/dist/MarkerCluster.css';
@@ -200,30 +201,16 @@ const HIGHLIGHT_MIN_POPULARITY = 75; // badge « Très attendu » et section dé
 const MOST_ANTICIPATED_COUNT = 12;
 const isHighlighted = (event) => (event?.popularity || 0) >= HIGHLIGHT_MIN_POPULARITY;
 
-const Home = ({ user, setUser }) => {
+const Home = ({ user, setUser, authPending = false }) => {
   const navigate = useNavigate();
   
-  // Initialisation instantanée depuis le cache de session navigateur pour un affichage en < 1ms
-  const [events, setEvents] = useState(() => {
-    try {
-      const cached = sessionStorage.getItem('musical_events_cache');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {}
-    return [];
-  });
-  const [loadingEvents, setLoadingEvents] = useState(() => {
-    try {
-      const cached = sessionStorage.getItem('musical_events_cache');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return false;
-      }
-    } catch (e) {}
-    return true;
-  });
+  // Affichage immédiat : liste déjà chargée pendant la visite, sinon copie de la
+  // dernière visite (IndexedDB), puis remplacement par la liste à jour du serveur
+  const [events, setEvents] = useState(() => getMemoryEvents() || []);
+  const [loadingEvents, setLoadingEvents] = useState(() => !getMemoryEvents());
+  const [refreshingEvents, setRefreshingEvents] = useState(true);
+  const [freshEventsLoaded, setFreshEventsLoaded] = useState(false);
+  const [favoritesSynced, setFavoritesSynced] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedCity, setSelectedCity] = useState("Toute la France");
   const [sortBy, setSortBy] = useState("date-asc");
@@ -246,51 +233,46 @@ const Home = ({ user, setUser }) => {
   };
 
   useEffect(() => {
-    const fetchEvents = async () => {
-      try {
-        const response = await api.get('/events');
-        if (response.data.success) {
-          const todayStr = new Date().toISOString().split('T')[0];
-          const rawEvents = response.data.events || [];
-          const eventsList = rawEvents.filter(e => {
-            if (!e.date || e.date === "Date TBD" || e.date === "À venir") return true;
-            return e.date >= todayStr;
-          });
-          setEvents(eventsList);
-          
-          // Mise en cache dans le navigateur pour un affichage instantané lors des visites suivantes
-          try {
-            sessionStorage.setItem('musical_events_cache', JSON.stringify(eventsList));
-          } catch (storageErr) {
-            // Quota sessionStorage si dépassement
-          }
+    let cancelled = false;
+    let fresh = false;
 
-          // Nettoyage automatique des favoris orphelins (qui n'existent plus)
-          if (user?.favorites?.length > 0 && eventsList.length > 0) {
-            const validIds = new Set(eventsList.map(e => String(e.id)));
-            const activeFavorites = user.favorites.filter(id => validIds.has(String(id)));
-            if (activeFavorites.length !== user.favorites.length) {
-              try {
-                const syncRes = await api.post('/users/favorites/sync', {
-                  activeEventIds: eventsList.map(e => String(e.id))
-                });
-                if (syncRes.data.success && setUser) {
-                  setUser({ ...user, favorites: activeFavorites });
-                }
-              } catch (syncErr) {
-                console.warn("Synchronisation favoris :", syncErr);
-              }
-            }
-          }
-        }
-      } catch (error) {
-        console.error("Erreur lors du chargement des événements :", error);
-      } finally {
+    readCachedEvents().then((cached) => {
+      if (cancelled || fresh || !cached) return;
+      setEvents((prev) => (prev.length ? prev : cached));
+      setLoadingEvents(false);
+    });
+
+    fetchEvents()
+      .then((eventsList) => {
+        if (cancelled) return;
+        fresh = true;
+        setEvents(eventsList);
+        setFreshEventsLoaded(true);
+      })
+      .catch((error) => console.error("Erreur lors du chargement des événements :", error))
+      .finally(() => {
+        if (cancelled) return;
         setLoadingEvents(false);
-      }
-    };
-    fetchEvents();
+        setRefreshingEvents(false);
+      });
+
+    return () => { cancelled = true; };
   }, []);
+
+  // Nettoyage des favoris orphelins (concerts disparus), une fois la liste à jour
+  // reçue et l'utilisateur connu (la session est vérifiée en parallèle)
+  useEffect(() => {
+    if (favoritesSynced || !freshEventsLoaded || !user?.favorites?.length || events.length === 0) return;
+    setFavoritesSynced(true);
+    const validIds = new Set(events.map(e => String(e.id)));
+    const activeFavorites = user.favorites.filter(id => validIds.has(String(id)));
+    if (activeFavorites.length === user.favorites.length) return;
+    api.post('/users/favorites/sync', { activeEventIds: [...validIds] })
+      .then((syncRes) => {
+        if (syncRes.data.success && setUser) setUser({ ...user, favorites: activeFavorites });
+      })
+      .catch((syncErr) => console.warn("Synchronisation favoris :", syncErr));
+  }, [favoritesSynced, freshEventsLoaded, user, events, setUser]);
 
   const handleLogout = async () => {
     const isConfirmed = window.confirm("Souhaitez-vous vous déconnecter ?");
@@ -570,6 +552,9 @@ const Home = ({ user, setUser }) => {
                   Déconnexion
                 </button>
               </>
+            ) : authPending ? (
+              // Session en cours de vérification : pas de « Connexion » qui clignote
+              <span className="w-24 h-7 rounded-full bg-zinc-900/80 animate-pulse" aria-hidden="true"></span>
             ) : (
               <>
                 <Link to="/login" className="text-zinc-400 hover:text-zinc-100 text-xs sm:text-sm font-medium tracking-wider uppercase transition-colors whitespace-nowrap">
@@ -968,6 +953,12 @@ const Home = ({ user, setUser }) => {
                 {filteredEvents.length} {filteredEvents.length > 1 ? "CONCERTS" : "CONCERT"}
               </span>
 
+              {refreshingEvents && !loadingEvents && (
+                <span className="text-[10px] uppercase tracking-widest text-zinc-600 font-mono animate-pulse" title="La liste à jour est en cours de chargement">
+                  Actualisation…
+                </span>
+              )}
+
               {(searchTerm || selectedCity !== "Toute la France") && (
                 <button 
                   onClick={() => {
@@ -1032,6 +1023,8 @@ const Home = ({ user, setUser }) => {
                       <img 
                         src={imgUrl} 
                         alt={event.name} 
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover group-hover:scale-105 group-hover:opacity-90 transition-all duration-500"
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-[#121215] via-transparent to-black/30 pointer-events-none"></div>
