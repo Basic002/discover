@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import api from "../api";
+import { fetchEvents, getMemoryEvents, readCachedEvents } from "../eventsCache";
 
 // Générateur de lien d'ajout à Google Calendar
 const getGoogleCalendarUrl = (event) => {
@@ -33,59 +34,41 @@ const getGoogleCalendarUrl = (event) => {
 
 const Favorites = ({ user, setUser }) => {
   const navigate = useNavigate();
-  const [allEvents, setAllEvents] = useState(() => {
-    try {
-      const cached = sessionStorage.getItem('musical_events_cache');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {}
-    return [];
-  });
-  const [loading, setLoading] = useState(() => {
-    try {
-      const cached = sessionStorage.getItem('musical_events_cache');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return false;
-      }
-    } catch (e) {}
-    return true;
-  });
+  const [allEvents, setAllEvents] = useState(() => getMemoryEvents() || []);
+  const [loading, setLoading] = useState(() => !getMemoryEvents());
+  // Le nettoyage des favoris n'utilise que la liste à jour du serveur, jamais la copie locale
+  const [freshEventsLoaded, setFreshEventsLoaded] = useState(false);
   const [selectedConcert, setSelectedConcert] = useState(null);
   const [cleanupNotice, setCleanupNotice] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
 
   // 1. Récupération des concerts
   useEffect(() => {
-    const fetchEvents = async () => {
-      try {
-        const res = await api.get('/events');
-        if (res.data.success) {
-          const todayStr = new Date().toISOString().split('T')[0];
-          const rawEvents = res.data.events || [];
-          const upcomingEvents = rawEvents.filter(e => {
-            if (!e.date || e.date === "Date TBD" || e.date === "À venir") return true;
-            return e.date >= todayStr;
-          });
-          setAllEvents(upcomingEvents);
-          try {
-            sessionStorage.setItem('musical_events_cache', JSON.stringify(upcomingEvents));
-          } catch (e) {}
-        }
-      } catch (err) {
-        console.error("Erreur lors de la récupération des événements :", err);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchEvents();
+    let cancelled = false;
+    let fresh = false;
+
+    readCachedEvents().then((cached) => {
+      if (cancelled || fresh || !cached) return;
+      setAllEvents((prev) => (prev.length ? prev : cached));
+      setLoading(false);
+    });
+
+    fetchEvents()
+      .then((upcomingEvents) => {
+        if (cancelled) return;
+        fresh = true;
+        setAllEvents(upcomingEvents);
+        setFreshEventsLoaded(true);
+      })
+      .catch((err) => console.error("Erreur lors de la récupération des événements :", err))
+      .finally(() => { if (!cancelled) setLoading(false); });
+
+    return () => { cancelled = true; };
   }, []);
 
   // 2. Nettoyage automatique des favoris inaccessibles / qui n'existent plus
   useEffect(() => {
-    if (!loading && allEvents.length > 0 && user?.favorites && user.favorites.length > 0) {
+    if (freshEventsLoaded && allEvents.length > 0 && user?.favorites && user.favorites.length > 0) {
       const validIds = new Set(allEvents.map(e => String(e.id)));
       const activeFavorites = user.favorites.filter(id => validIds.has(String(id)));
       const removedCount = user.favorites.length - activeFavorites.length;
@@ -101,13 +84,13 @@ const Favorites = ({ user, setUser }) => {
         }).catch(console.error);
       }
     }
-  }, [loading, allEvents, user?.favorites, setUser]);
+  }, [freshEventsLoaded, allEvents, user?.favorites, setUser]);
 
   // Filtrer les événements valides et identifier les favoris inaccessibles
   const userFavIds = (user?.favorites || []).map(id => String(id));
   const validEventIdSet = new Set(allEvents.map(e => String(e.id)));
   const favoriteEvents = allEvents.filter(evt => userFavIds.includes(String(evt.id)));
-  const inaccessibleFavIds = (!loading && allEvents.length > 0)
+  const inaccessibleFavIds = (freshEventsLoaded && allEvents.length > 0)
     ? userFavIds.filter(id => !validEventIdSet.has(String(id)))
     : [];
 
