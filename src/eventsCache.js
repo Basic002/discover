@@ -66,13 +66,36 @@ export const readCachedEvents = () => {
   return cachedRead;
 };
 
+// Pendant un redémarrage du serveur (réveil, déploiement), la requête peut échouer :
+// pas de réponse (connexion coupée), 502/504 de l'hébergeur, ou 503 tant que le
+// catalogue n'est pas collecté. On réessaie pendant environ 2 minutes.
+const MAX_STARTUP_RETRIES = 8;
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const requestEvents = async () => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await api.get("/events");
+    } catch (error) {
+      const retryable = !error.response || RETRYABLE_STATUSES.has(error.response.status);
+      if (!retryable || attempt >= MAX_STARTUP_RETRIES) throw error;
+      const retryAfter = Number(error.response?.headers?.["retry-after"]);
+      const delaySeconds = retryAfter > 0 ? Math.min(retryAfter, 30) : Math.min(2 ** attempt, 15);
+      await wait(delaySeconds * 1000);
+    }
+  }
+};
+
 /** Liste à jour depuis le serveur (requête partagée pendant 1 minute). */
 export const fetchEvents = () => {
   if (!inflight || Date.now() - inflightAt > FETCH_REUSE_MS) {
     inflightAt = Date.now();
-    inflight = api.get("/events").then((response) => {
+    inflight = requestEvents().then((response) => {
       if (!response.data?.success) throw new Error("Réponse invalide du serveur");
       const events = upcomingOnly(response.data.events || []);
+      // Une liste vide n'écrase jamais la copie locale : c'est un incident côté serveur
+      if (events.length === 0) throw new Error("Catalogue des concerts vide");
       memoryEvents = events;
       writeCachedEvents(events);
       return events;
