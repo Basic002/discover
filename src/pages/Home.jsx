@@ -194,6 +194,12 @@ const customGothMarker = L.divIcon({
   popupAnchor: [0, -32]
 });
 
+// Score de popularité (0-100) calculé par le serveur : taille de la salle,
+// ampleur de la tournée et notoriété de l'artiste
+const HIGHLIGHT_MIN_POPULARITY = 75; // badge « Très attendu » et section dédiée
+const MOST_ANTICIPATED_COUNT = 12;
+const isHighlighted = (event) => (event?.popularity || 0) >= HIGHLIGHT_MIN_POPULARITY;
+
 const Home = ({ user, setUser }) => {
   const navigate = useNavigate();
   
@@ -368,6 +374,11 @@ const Home = ({ user, setUser }) => {
       const dateStr = (event.date || "").toLowerCase();
       return eventName.includes(term) || venueName.includes(term) || cityName.includes(term) || dateStr.includes(term);
     }).sort((a, b) => {
+      if (sortBy === "popularity-desc") {
+        const diff = (b.popularity || 0) - (a.popularity || 0);
+        if (diff !== 0) return diff;
+        return (a.date || "9999-99-99").localeCompare(b.date || "9999-99-99");
+      }
       if (sortBy === "date-asc") {
         const da = a.date || "9999-99-99";
         const db = b.date || "9999-99-99";
@@ -392,6 +403,33 @@ const Home = ({ user, setUser }) => {
       return 0;
     });
   }, [events, selectedCity, searchTerm, sortBy]);
+
+  // « Les plus attendus » : meilleurs scores de popularité de la sélection (ville),
+  // une seule date par artiste (la plus proche parmi ses dates les mieux notées)
+  const mostAnticipated = useMemo(() => {
+    if (searchTerm.trim()) return [];
+    const candidates = events
+      .filter((event) => (event.popularity || 0) >= HIGHLIGHT_MIN_POPULARITY)
+      .filter((event) => {
+        if (!selectedCity || selectedCity === "Toute la France") return true;
+        const cityName = (event.city || event._embedded?.venues?.[0]?.city?.name || "").toLowerCase();
+        return cityName.includes(selectedCity.toLowerCase());
+      })
+      .sort((a, b) =>
+        (b.popularity || 0) - (a.popularity || 0) ||
+        (a.date || "9999-99-99").localeCompare(b.date || "9999-99-99")
+      );
+    const seenArtists = new Set();
+    const result = [];
+    for (const event of candidates) {
+      const artistKey = event.artistId || (event.name || "").toLowerCase();
+      if (seenArtists.has(artistKey)) continue;
+      seenArtists.add(artistKey);
+      result.push(event);
+      if (result.length >= MOST_ANTICIPATED_COUNT) break;
+    }
+    return result;
+  }, [events, selectedCity, searchTerm]);
 
   // Calculs de pagination dynamique
   const totalPages = Math.max(1, Math.ceil(filteredEvents.length / eventsPerPage));
@@ -819,7 +857,64 @@ const Home = ({ user, setUser }) => {
         {/* LISTE DES CONCERTS EN BAS */}
         {activeTab !== 'map' && (
         <div id="events-section">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-6 border-b border-zinc-800/60 pb-3 gap-3">
+          {/* LES PLUS ATTENDUS : grandes salles, grandes tournées, artistes reconnus */}
+          {!loadingEvents && mostAnticipated.length > 0 && (
+            <section className="mb-10" aria-labelledby="most-anticipated-title">
+              <div className="flex items-end justify-between mb-4 border-b border-zinc-800/60 pb-3 gap-3">
+                <div>
+                  <h2 id="most-anticipated-title" className="text-xl sm:text-2xl font-title font-bold tracking-[0.18em] uppercase flex items-center gap-2.5 text-zinc-100">
+                    <span className="text-amber-400 text-base">🔥</span>
+                    <span>{selectedCity !== "Toute la France" ? `Les plus attendus à ${selectedCity}` : "Les plus attendus"}</span>
+                  </h2>
+                  <p className="text-[11px] font-mono uppercase tracking-wider text-zinc-500 mt-1">
+                    Stades, grandes salles et tournées des artistes les plus suivis
+                  </p>
+                </div>
+                <button
+                  onClick={() => {
+                    setSortBy("popularity-desc");
+                    document.getElementById("all-events-title")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
+                  className="text-xs text-amber-300 hover:text-amber-200 hover:underline uppercase tracking-wider font-mono cursor-pointer whitespace-nowrap"
+                >
+                  Voir tout →
+                </button>
+              </div>
+              <div className="flex gap-4 overflow-x-auto pb-3 snap-x snap-mandatory [scrollbar-width:thin] [scrollbar-color:#3f3f46_transparent]">
+                {mostAnticipated.map((event) => {
+                  const venueName = event.venue || event._embedded?.venues?.[0]?.name || "Scène Principale";
+                  const cityName = event.city || event._embedded?.venues?.[0]?.city?.name || "France";
+                  const imgUrl = event.images?.[0]?.url || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=800&q=80";
+                  return (
+                    <button
+                      key={event.id}
+                      onClick={() => setSelectedEvent(event)}
+                      className="snap-start shrink-0 w-64 sm:w-72 text-left bg-[#121215] rounded-xl overflow-hidden border border-amber-900/40 hover:border-amber-600/60 hover:shadow-[0_0_20px_rgba(245,158,11,0.15)] transition-all duration-300 group cursor-pointer"
+                      title={event.name}
+                    >
+                      <div className="h-36 overflow-hidden relative bg-black">
+                        <img src={imgUrl} alt={event.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
+                        <div className="absolute inset-0 bg-gradient-to-t from-[#121215] via-transparent to-transparent pointer-events-none"></div>
+                        <div className="absolute top-2.5 right-2.5 bg-black/80 backdrop-blur-md px-2.5 py-0.5 rounded-full text-[10px] font-mono tracking-wider text-zinc-300 border border-zinc-800/80">
+                          {event.date || "Date à venir"}
+                        </div>
+                      </div>
+                      <div className="p-3">
+                        <h3 className="font-title font-semibold text-sm text-zinc-100 truncate group-hover:text-amber-200 transition-colors tracking-wide">
+                          {event.name}
+                        </h3>
+                        <p className="text-zinc-400 text-[11px] truncate mt-1 font-body">
+                          <span className="text-amber-400">📍</span> {venueName} • {cityName}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          <div id="all-events-title" className="flex flex-col sm:flex-row sm:items-center justify-between mb-6 border-b border-zinc-800/60 pb-3 gap-3 scroll-mt-24">
             <h2 className="text-xl sm:text-2xl font-title font-bold tracking-[0.18em] uppercase flex items-center gap-2.5 text-zinc-100">
               <span className="text-rose-600 font-serif text-base">✦</span>
               <span>
@@ -843,6 +938,7 @@ const Home = ({ user, setUser }) => {
                   className="bg-[#121215] border border-zinc-800 text-zinc-300 text-xs font-mono rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-rose-800 cursor-pointer"
                 >
                   <option value="date-asc">Date (plus proches)</option>
+                  <option value="popularity-desc">🔥 Les plus attendus</option>
                   <option value="date-desc">Date (plus lointains)</option>
                   <option value="name-asc">Artiste (A-Z)</option>
                   <option value="name-desc">Artiste (Z-A)</option>
@@ -942,6 +1038,11 @@ const Home = ({ user, setUser }) => {
                       <div className="absolute top-3 right-3 bg-black/80 backdrop-blur-md px-3 py-1 rounded-full text-[11px] font-mono tracking-wider text-zinc-300 border border-zinc-800/80">
                         {event.date || "Date à venir"}
                       </div>
+                      {isHighlighted(event) && (
+                        <div className="absolute bottom-3 left-3 bg-amber-500/90 text-black px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider shadow-md">
+                          🔥 Très attendu
+                        </div>
+                      )}
                     </div>
 
                     {/* Contenu textuel */}
